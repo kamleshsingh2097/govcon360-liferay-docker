@@ -1,0 +1,12 @@
+# Exclude multi-GB Liferay Tomcat bundle and archives
+liferay-dxp-tomcat-*/
+*.7z
+*.tar.gz
+*.zip
+
+# Exclude DXP activation keys and environment secrets
+*.xml
+*.li
+.env
+portal-ext.properties
+extracted/

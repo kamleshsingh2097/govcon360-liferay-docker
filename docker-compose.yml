@@ -1,0 +1,26 @@
+services:
+  liferay-dxp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: liferay-dxp-2026q1
+    restart: unless-stopped
+    environment:
+      JAVA_OPTS: "-Xms2g -Xmx4g -Duser.timezone=Asia/Kolkata"
+    ports:
+      - "8080:8080"
+    volumes:
+      - liferay_data:/opt/liferay/data
+      - liferay_logs:/opt/liferay/logs
+      - tomcat_logs:/opt/liferay/tomcat/logs
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 120s
+
+volumes:
+  liferay_data:
+  liferay_logs:
+  tomcat_logs:

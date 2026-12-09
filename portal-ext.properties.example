@@ -1,0 +1,22 @@
+# --- Shared PostgreSQL 16 Connection (192.168.1.7:5432 / appdb) ---
+jdbc.default.driverClassName=org.postgresql.Driver
+jdbc.default.url=jdbc:postgresql://192.168.1.7:5432/appdb?currentSchema=liferay
+jdbc.default.username=liferay_user
+jdbc.default.password=<CHANGE_ME_LIFERAY_PASSWORD>
+
+# --- HikariCP Pool Stability ---
+jdbc.default.hikari.maxLifetime=600000
+jdbc.default.hikari.keepaliveTime=120000
+
+# --- Startup & Teammate Registration ---
+setup.wizard.enabled=false
+company.security.strangers=true
+company.security.strangers.verify=false
+
+# --- LAN Host & Redirect Routing ---
+web.server.host=192.168.1.7
+web.server.http.port=8080
+redirect.url.domains.allowed=localhost,192.168.1.7
+
+# --- Uncomment ONLY if Samriddhi's job-nginx routes Liferay under /portal ---
+# portal.proxy.path=/portal
