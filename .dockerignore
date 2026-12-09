@@ -1,1 +1,13 @@
+.git
+.gitignore
+*.md
 *.7z
+*.tar.gz
+*.zip
+*.xml
+*.li
+.env
+portal-ext.properties
+portal-ext.properties.example
+.DS_Store
+Thumbs.db
