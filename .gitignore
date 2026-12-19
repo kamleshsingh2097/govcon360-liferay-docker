@@ -1,12 +1,16 @@
-# Exclude multi-GB Liferay Tomcat bundle and archives
-liferay-dxp-tomcat-*/
+# Archives
 *.7z
 *.tar.gz
 *.zip
 
-# Exclude DXP activation keys and environment secrets
+# DXP activation keys and environment secrets
 *.xml
 *.li
 .env
-portal-ext.properties
-extracted/
+
+# Temporary Gradle distribution copied in by Jenkins before the build
+.gradle-dist/
+
+# OS files
+.DS_Store
+Thumbs.db

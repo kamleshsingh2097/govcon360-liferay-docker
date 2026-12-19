@@ -1,26 +1,43 @@
+# Liferay DXP for GovCon360, running on the shared app-net network.
+# Mirrors job-liferay/docker-compose.yml of jenkins-job-pipeline.
+#
+# Prerequisites:
+#   - docker network create app-net
+#   - postgres-shared running (see govcon360-postgres-stack)
+#   - image built from the Liferay workspace (see Dockerfile) as app-liferay:latest
+#   - .env created from .env.example
+
 services:
-  liferay-dxp:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: liferay-dxp-2026q1
+  app-liferay:
+    image: ${LIFERAY_IMAGE:-app-liferay:latest}
+    container_name: app-liferay
+    extra_hosts:
+      - "app.react.local.com:172.22.0.1"
+      - "liferay.react.local.com:172.22.0.1"
     restart: unless-stopped
-    environment:
-      JAVA_OPTS: "-Xms2g -Xmx4g -Duser.timezone=Asia/Kolkata"
+    mem_limit: ${LIFERAY_MEM_LIMIT:-6g}
     ports:
-      - "8080:8080"
+      - "${LIFERAY_HOST_PORT:-8083}:8080"
     volumes:
       - liferay_data:/opt/liferay/data
-      - liferay_logs:/opt/liferay/logs
-      - tomcat_logs:/opt/liferay/tomcat/logs
-    healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:8080 || exit 1"]
-      interval: 30s
-      timeout: 10s
-      retries: 10
-      start_period: 120s
+      - ${LIFERAY_LICENSE_DIR:-/home/sw/secrets/liferay}:/mnt/liferay/deploy:ro
+      - ${LIFERAY_LICENSE_DIR:-/home/sw/secrets/liferay}/LiferayActivationKey_DXPDevelopment_developer.li:/opt/liferay/data/license/LiferayActivationKey_DXPDevelopment_developer.li:ro
+      - ./portal-ext.properties:/opt/liferay/portal-ext.properties:ro
+    environment:
+      # Liferay maps LIFERAY_<PROPERTY> env vars onto portal-ext properties
+      # (PERIOD = ".", UPPERCASE_X = capital X).
+      LIFERAY_JDBC_PERIOD_DEFAULT_PERIOD_DRIVER_UPPERCASE_CLASS_UPPERCASE_NAME: org.postgresql.Driver
+      LIFERAY_JDBC_PERIOD_DEFAULT_PERIOD_URL: "jdbc:postgresql://postgres-shared:5432/appdb?currentSchema=liferay&useUnicode=true&characterEncoding=UTF-8&useFastDateParsing=false"
+      LIFERAY_JDBC_PERIOD_DEFAULT_PERIOD_USERNAME: "${LIFERAY_DB_USER}"
+      LIFERAY_JDBC_PERIOD_DEFAULT_PERIOD_PASSWORD: "${LIFERAY_DB_PASSWORD}"
+      LIFERAY_SETUP_PERIOD_WIZARD_PERIOD_ENABLED: "false"
+    networks:
+      - app-net
 
 volumes:
   liferay_data:
-  liferay_logs:
-  tomcat_logs:
+
+networks:
+  app-net:
+    external: true
+    name: app-net

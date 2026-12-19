@@ -1,10 +1,14 @@
 # GovCon360 – Liferay DXP Docker Setup
 
-Dockerized deployment of **Liferay DXP (2026.Q1)** for the GovCon360 project. It packages a Liferay Tomcat bundle into a container running on **Eclipse Temurin JDK 21**, connects to an **external shared PostgreSQL 16** database, and runs with a single `docker compose up`.
+Dockerized deployment of **Liferay DXP (2026.Q1)** for the GovCon360 project. It builds the custom **auth-bridge OSGi modules**, layers them onto the official Liferay DXP image, connects to the **shared PostgreSQL 16** container (`postgres-shared`) and runs behind the **nginx edge** under the `/liferay` path, as part of the integrated Keycloak + React + Spring Boot platform.
 
-> This repository contains only the Docker configuration. The Liferay bundle itself (multi-GB), license/activation keys, and real credentials are intentionally **not** committed.
+This repository is the standalone version of the `job-liferay` module of the [`jenkins-job-pipeline`](https://github.com/Smr2dhi/jenkins-job-pipeline) repository. The Dockerfile, compose file and `portal-ext.properties` are kept identical, so the same files work both by hand and when deployed by the Jenkins **Job Liferay** stage.
+
+> This repository contains only the Docker configuration. The Liferay Gradle workspace (with the auth-bridge modules), the DXP activation key and real credentials are intentionally **not** committed here.
 
 ---
+
+> **Integrated pipeline:** the full GovCon360 platform (Jenkins pipeline with Postgres, Keycloak, Spring Boot, React, Liferay, API gateway and nginx) lives in [https://github.com/Smr2dhi/jenkins-job-pipeline](https://github.com/Smr2dhi/jenkins-job-pipeline). This repo is the standalone Liferay module that feeds the `job-liferay` part of that pipeline.
 
 ## Table of Contents
 
@@ -14,9 +18,11 @@ Dockerized deployment of **Liferay DXP (2026.Q1)** for the GovCon360 project. It
 - [Prerequisites](#prerequisites)
 - [Getting Started](#getting-started)
 - [Configuration](#configuration)
+- [Integration with Keycloak, React and nginx](#integration-with-keycloak-react-and-nginx)
 - [Docker Details](#docker-details)
+- [Jenkins pipeline deployment](#jenkins-pipeline-deployment)
+- [Related repositories](#related-repositories)
 - [Common Commands](#common-commands)
-- [Reverse Proxy / Subpath Setup](#reverse-proxy--subpath-setup)
 - [Security Notes](#security-notes)
 - [Troubleshooting](#troubleshooting)
 
@@ -26,259 +32,275 @@ Dockerized deployment of **Liferay DXP (2026.Q1)** for the GovCon360 project. It
 
 | Item | Value |
 |------|-------|
-| Platform | Liferay DXP 2026.Q1 (Tomcat bundle) |
-| Base image | `eclipse-temurin:21-jdk` |
-| Database | PostgreSQL 16 (external, not part of this compose file) |
-| JDBC driver | `postgresql-42.7.3.jar` (bundled in `drivers/`) |
-| Connection pool | HikariCP |
-| Exposed port | `8080` |
-| JVM heap | `-Xms2g -Xmx4g` |
-| Timezone | `Asia/Kolkata` |
+| Platform | Liferay DXP 2026.Q1 LTS (`liferay/dxp:2026.q1.0-lts`) |
+| Build | Multi-stage: Gradle builds the auth-bridge modules on `eclipse-temurin:21-jdk` |
+| Custom modules | `liferay-auth-bridge-api`, `liferay-auth-bridge-impl` |
+| Database | Shared PostgreSQL 16 (`postgres-shared`, db `appdb`, schema `liferay`) |
+| Docker network | `app-net` (external) |
+| Container name | `app-liferay` |
+| Host port | `8083` → container `8080` (configurable) |
+| Public path | `https://<domain>/liferay/` through `nginx-edge` |
+| Memory limit | `6g` (configurable) |
 
 ## Architecture
 
 ```
-   Browser / Team on LAN
-            │  :8080
-            ▼
-┌───────────────────────────┐
-│  Docker container         │
-│  liferay-dxp-2026q1       │
-│  Liferay DXP on Tomcat    │
-│  (Temurin JDK 21)         │
-└─────────────┬─────────────┘
-              │ JDBC (HikariCP)
-              ▼
-┌───────────────────────────┐
-│  PostgreSQL 16            │
-│  host: 192.168.1.7:5432   │
-│  db: appdb / schema:      │
-│  liferay                  │
-└───────────────────────────┘
+   Browser
+      │ https :443
+      ▼
+┌──────────────────────────────────────────┐
+│ nginx-edge                               │
+│  /            → app-react-1:5173 (React) │
+│  /api/        → api-gateway:8090         │
+│  /keycloak/   → app-keycloak:8080        │
+│  /liferay/    → app-liferay:8080         │
+│  /liferay/callback → React (OAuth2 PKCE) │
+│  /o/auth-bridge/ → 403 (not public)      │
+└──────────────┬───────────────────────────┘
+               ▼
+      ┌──────────────────┐  user-storage SPI   ┌──────────────┐
+      │ app-liferay      │◄────────────────────│ app-keycloak │
+      │ DXP + auth-bridge│                     └──────┬───────┘
+      └────────┬─────────┘                            │
+               │ JDBC (currentSchema=liferay)         │ JDBC (keycloak)
+               ▼                                      ▼
+            ┌───────────────────────────────────────────┐
+            │ postgres-shared (PG16, db appdb)          │
+            └───────────────────────────────────────────┘
 ```
 
-Liferay's state is persisted in three named Docker volumes (`liferay_data`, `liferay_logs`, `tomcat_logs`), so the container can be rebuilt without losing documents or logs.
+Liferay's state is persisted in the named Docker volume `liferay_data`, so the container can be rebuilt without losing documents or index data.
 
 ## Repository Structure
 
 ```
 .
-├── Dockerfile                       # Builds the Liferay image from the extracted bundle
-├── docker-compose.yml               # Service, ports, volumes, healthcheck, JVM options
-├── portal-ext.properties.example    # Template for Liferay portal configuration
-├── drivers/
-│   └── postgresql-42.7.3.jar        # PostgreSQL JDBC driver copied into Tomcat's lib/
+├── Dockerfile                # Multi-stage build: auth-bridge modules → liferay/dxp image
+├── docker-compose.yml        # Service, network, ports, volumes, JDBC env vars
+├── portal-ext.properties     # Proxy / virtual-host / registration settings (no secrets)
+├── .env.example              # Template for environment variables
 ├── .dockerignore
 └── .gitignore
 ```
 
-Files you must create locally (git-ignored):
+Files you create locally (git-ignored):
 
 ```
-├── extracted/liferay-dxp/           # Your unpacked Liferay DXP Tomcat bundle
-└── portal-ext.properties            # Your real config, copied from the .example file
+└── .env                      # Real DB password, ports, license directory
 ```
 
 ## Prerequisites
 
 - [Docker](https://docs.docker.com/get-docker/) and Docker Compose v2
-- At least **6 GB of free RAM** for the container (heap is set to 4 GB max, plus overhead)
-- A Liferay DXP 2026.Q1 Tomcat bundle (downloaded from Liferay Help Center)
-- A valid DXP **activation key** (`.xml` file) if you are running DXP and not Portal CE
-- Network access to a PostgreSQL 16 instance with a database and user prepared for Liferay
+- At least **6 GB of free RAM** for the container (`mem_limit` default is 6g)
+- The shared network and database from `govcon360-postgres-stack`:
+  ```bash
+  docker network create app-net      # once; Jenkins also creates it if missing
+  ```
+  with `postgres-shared` running and the `liferay_user` role / `liferay` schema created by its init script
+- The **Liferay Gradle workspace** containing `modules/liferay-auth-bridge-api` and `modules/liferay-auth-bridge-impl`, with the Gradle wrapper
+- A cached Gradle 8.9 distribution zip (`gradle-8.9-bin.zip`), used so the image builds without downloading Gradle
+- A valid DXP **activation key** (`.li`) in a license directory on the host
 
 ## Getting Started
 
-### 1. Clone the repository
+### 1. Clone this repository
 
 ```bash
 git clone <repo-url>
 cd govcon360-liferay-docker
 ```
 
-### 2. Add the Liferay bundle
-
-Extract your Liferay DXP Tomcat bundle so that the contents land in `extracted/liferay-dxp/`. That folder should directly contain `tomcat/`, `osgi/`, `data/`, etc.
+### 2. Configure the environment
 
 ```bash
-mkdir -p extracted
-# Example – adjust file names to match your download
-tar -xzf liferay-dxp-tomcat-2026.q1.x.tar.gz -C extracted
-mv extracted/liferay-dxp-* extracted/liferay-dxp   # only if the folder name differs
+cp .env.example .env
 ```
 
-Expected layout:
+Edit `.env` and set `LIFERAY_DB_PASSWORD` to the same value as `LIFERAY_DB_PASSWORD` in the Postgres stack's `.env`.
+
+### 3. Prepare the license directory
+
+Put the activation key in the folder named by `LIFERAY_LICENSE_DIR` (default `/home/sw/secrets/liferay`). The compose file expects:
 
 ```
-extracted/liferay-dxp/
-├── tomcat/
-├── osgi/
-├── data/
-├── deploy/
-└── ...
+/home/sw/secrets/liferay/LiferayActivationKey_DXPDevelopment_developer.li
 ```
 
-### 3. Prepare the database
+The directory is mounted read-only at `/mnt/liferay/deploy`, and the key is also mounted at `/opt/liferay/data/license/`.
 
-On your PostgreSQL 16 server, create the database, a dedicated user, and the schema Liferay will use (names below match the example config):
+### 4. Build the image
 
-```sql
-CREATE USER liferay_user WITH PASSWORD 'your-strong-password';
-CREATE DATABASE appdb;
-\c appdb
-CREATE SCHEMA liferay AUTHORIZATION liferay_user;
-GRANT ALL PRIVILEGES ON DATABASE appdb TO liferay_user;
-```
-
-### 4. Configure Liferay
+The **build context is the Liferay Gradle workspace**, not this repo. Make the Gradle zip available inside it first:
 
 ```bash
-cp portal-ext.properties.example portal-ext.properties
+mkdir -p /path/to/liferay-workspace/.gradle-dist
+cp gradle-8.9-bin.zip /path/to/liferay-workspace/.gradle-dist/
+
+docker build \
+  -f Dockerfile \
+  -t app-liferay:latest \
+  /path/to/liferay-workspace
 ```
 
-Edit `portal-ext.properties` and set the DB host, credentials, and host/redirect values for your environment. See [Configuration](#configuration).
+The build:
 
-### 5. Build and start
+1. Compiles `liferay-auth-bridge-api` and `liferay-auth-bridge-impl` with Gradle.
+2. Starts from `liferay/dxp:2026.q1.0-lts`.
+3. Copies both jars into `/opt/liferay/osgi/modules/` so Liferay deploys them on start.
+
+### 5. Start Liferay
 
 ```bash
-docker compose up -d --build
+docker compose up -d
+docker compose logs -f app-liferay
 ```
 
-The first startup takes several minutes while Liferay creates its schema and deploys modules. Follow progress with:
-
-```bash
-docker compose logs -f liferay-dxp
-```
+First startup takes several minutes while Liferay creates its schema and deploys modules.
 
 ### 6. Open the portal
 
-Once the logs show the server has started (and the healthcheck is `healthy`), visit:
-
-```
-http://localhost:8080
-```
-
-or `http://<host-ip>:8080` from another machine on the LAN.
+- Through the edge proxy: `https://app.react.local.com/liferay/`
+- Directly on the host (debugging): `http://localhost:8083`
 
 ## Configuration
 
-All Liferay-specific settings live in `portal-ext.properties` (copied into the image at `/opt/liferay/portal-ext.properties`).
+### `portal-ext.properties`
+
+Mounted read-only at `/opt/liferay/portal-ext.properties`. It contains no secrets, so it is committed.
 
 | Property | Purpose |
 |----------|---------|
 | `jdbc.default.driverClassName` | PostgreSQL driver class (`org.postgresql.Driver`) |
-| `jdbc.default.url` | JDBC URL, including host, port, database and `currentSchema=liferay` |
-| `jdbc.default.username` / `password` | Database credentials |
-| `jdbc.default.hikari.maxLifetime` | Max connection lifetime (600000 ms) – keeps connections fresher than DB/network idle timeouts |
-| `jdbc.default.hikari.keepaliveTime` | Keepalive ping interval (120000 ms) – prevents idle connections being dropped |
-| `setup.wizard.enabled=false` | Skips the first-run setup wizard; DB is configured here instead |
-| `company.security.strangers=true` | Allows people to create their own accounts (teammate self-registration) |
-| `company.security.strangers.verify=false` | Doesn't require email verification for new accounts |
-| `web.server.host` / `web.server.http.port` | Host and port Liferay uses when generating URLs |
-| `redirect.url.domains.allowed` | Domains allowed for post-login/redirect URLs |
-| `portal.proxy.path` | *(optional)* Set to `/portal` only if a reverse proxy serves Liferay under that subpath |
+| `company.security.strangers=true` | Allows people to create their own accounts (self-registration) |
+| `company.security.strangers.verify=false` | No email verification for new accounts |
+| `virtual.hosts.valid.hosts` | Host names Liferay accepts: localhost, `app-liferay`, `liferay.react.local.com`, `app.react.local.com` |
+| `web.server.forwarded.host/port/protocol.*` | Trust `X-Forwarded-Host`, `X-Forwarded-Port` and `X-Forwarded-Proto` set by nginx, so Liferay builds correct https URLs |
+| `portal.proxy.path=/liferay` | Liferay is served under `/liferay` behind nginx |
 
-> **Important:** `portal-ext.properties` is git-ignored because it contains the database password. Never commit it.
-
-### Environment variables (docker-compose.yml)
+### Environment variables (`.env`)
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `JAVA_OPTS` | `-Xms2g -Xmx4g -Duser.timezone=Asia/Kolkata` | JVM heap and timezone. Adjust to match available RAM and your timezone. |
+| `LIFERAY_IMAGE` | `app-liferay:latest` | Image to run (Jenkins sets a build-number tag) |
+| `LIFERAY_HOST_PORT` | `8083` | Host port mapped to Liferay's 8080 |
+| `LIFERAY_MEM_LIMIT` | `6g` | Container memory limit |
+| `LIFERAY_LICENSE_DIR` | `/home/sw/secrets/liferay` | Host folder holding the activation key |
+| `LIFERAY_DB_USER` | `liferay_user` | Database role (created by the Postgres stack) |
+| `LIFERAY_DB_PASSWORD` | – | Password for that role |
+
+### Database settings (docker-compose.yml)
+
+The JDBC connection is supplied through Liferay's `LIFERAY_<PROPERTY>` environment-variable convention (`PERIOD` = `.`, `UPPERCASE_X` = capital `X`):
+
+| Environment variable | Resulting property |
+|----------------------|--------------------|
+| `LIFERAY_JDBC_PERIOD_DEFAULT_PERIOD_DRIVER_UPPERCASE_CLASS_UPPERCASE_NAME` | `jdbc.default.driverClassName` |
+| `LIFERAY_JDBC_PERIOD_DEFAULT_PERIOD_URL` | `jdbc.default.url` → `jdbc:postgresql://postgres-shared:5432/appdb?currentSchema=liferay&...` |
+| `LIFERAY_JDBC_PERIOD_DEFAULT_PERIOD_USERNAME` / `_PASSWORD` | `jdbc.default.username` / `password` from `.env` |
+| `LIFERAY_SETUP_PERIOD_WIZARD_PERIOD_ENABLED` | `setup.wizard.enabled=false` |
+
+## Integration with Keycloak, React and nginx
+
+- **Keycloak:** Keycloak runs a `liferay-user-storage` provider (a custom user-storage SPI) so users that exist in Liferay can sign in through Keycloak. It reaches Liferay on `app-net` through the auth-bridge modules built into this image.
+- **React:** the React app (`app-react-1`) uses Liferay for OAuth2 with PKCE. The canonical base URL is `https://app.react.local.com` and the redirect URI is `https://app.react.local.com/liferay/callback`, which nginx routes back to React.
+- **nginx:** `nginx-edge` serves Liferay under `/liferay/` (and `/o/`, `/web/`, `/c/`, `/group/`, `/image/` for Liferay's own paths). It strips the `/liferay` prefix when forwarding and sets `X-Forwarded-*` headers, which `portal-ext.properties` is configured to trust. `/o/auth-bridge/` is blocked (HTTP 403) at the edge so the bridge API is only reachable inside `app-net`.
+- **PostgreSQL:** Liferay uses `postgres-shared` with the `liferay` schema, shared with Keycloak and Spring Boot but isolated by role.
+- **`extra_hosts`:** `app.react.local.com` and `liferay.react.local.com` are mapped to the Docker bridge gateway (`172.22.0.1`) so the container can reach the public hostnames through nginx. Adjust the IP if your `app-net` gateway differs (`docker network inspect app-net`).
 
 ## Docker Details
 
 ### Dockerfile
 
-1. Starts from `eclipse-temurin:21-jdk`.
-2. Sets `LIFERAY_HOME=/opt/liferay` and `CATALINA_HOME=/opt/liferay/tomcat`.
-3. Copies the extracted bundle from `extracted/liferay-dxp/` into `/opt/liferay/`.
-4. Copies the PostgreSQL JDBC driver into `tomcat/lib/`.
-5. Copies `portal-ext.properties` into `LIFERAY_HOME`.
-6. Creates data/log directories and marks Tomcat scripts executable.
-7. Runs `catalina.sh run` in the foreground on port `8080`.
+1. **Builder stage** (`eclipse-temurin:21-jdk`): copies the workspace, installs the cached Gradle 8.9 distribution, then builds the two auth-bridge jars with `./gradlew ... --no-daemon`.
+2. **Runtime stage** (`liferay/dxp:2026.q1.0-lts`): copies the built jars into `/opt/liferay/osgi/modules/`.
+
+The official image already includes Tomcat and the PostgreSQL driver, so no manual bundle extraction or driver copy is needed.
 
 ### Volumes
 
-| Volume | Mount point | Contents |
-|--------|-------------|----------|
-| `liferay_data` | `/opt/liferay/data` | Document library, search/index data, etc. |
-| `liferay_logs` | `/opt/liferay/logs` | Liferay application logs |
-| `tomcat_logs` | `/opt/liferay/tomcat/logs` | Tomcat logs |
-
-### Healthcheck
-
-The container is probed with `curl -sf http://localhost:8080` every 30 s (10 s timeout, 10 retries) after a 120 s start period, to allow for Liferay's slow first boot.
+| Volume / mount | Container path | Contents |
+|----------------|----------------|----------|
+| `liferay_data` | `/opt/liferay/data` | Document library, search/index data |
+| `${LIFERAY_LICENSE_DIR}` (read-only) | `/mnt/liferay/deploy` | License / deployable files |
+| activation key (read-only) | `/opt/liferay/data/license/...li` | DXP activation key |
+| `./portal-ext.properties` (read-only) | `/opt/liferay/portal-ext.properties` | Portal config |
 
 ### Restart policy
 
 `unless-stopped` – the container restarts automatically after crashes or host reboots, unless you stop it manually.
 
+## Jenkins pipeline deployment
+
+In `jenkins-job-pipeline`, the **Job Liferay** stage (run with `TARGET_JOB = ALL` or `job-liferay`) automates everything above:
+
+1. Syncs the Liferay workspace repo (`main`) when `SYNC_REPOS` is enabled.
+2. Loads `LIFERAY_DB_*` from `job-infra/.env` and `job-liferay/.env`; fails if `LIFERAY_DB_PASSWORD` is missing.
+3. Records the currently running image, and ensures `app-net` exists.
+4. Copies the cached Gradle zip into the workspace and builds `app-liferay:<BUILD_NUMBER>` (also tagged `latest`).
+5. Runs `docker compose up -d`, then polls `http://localhost:8080/` inside the container for up to 15 minutes (180 × 5 s) until it returns 200/301/302/303.
+6. If the health check fails, rolls back to the previous image.
+7. Keeps the latest three numbered image tags and removes older ones.
+
+Full pipeline source: [https://github.com/Smr2dhi/jenkins-job-pipeline](https://github.com/Smr2dhi/jenkins-job-pipeline) (`Jenkinsfile`, stage **Job Liferay**, and the `job-liferay/` folder).
+
 ## Common Commands
 
 ```bash
-# Build and start in the background
-docker compose up -d --build
+# Start (image already built)
+docker compose up -d
 
 # View live logs
-docker compose logs -f liferay-dxp
+docker compose logs -f app-liferay
 
-# Check container health
+# Check container state
 docker compose ps
 
-# Stop (data volumes are kept)
+# Stop (data volume is kept)
 docker compose down
 
-# Restart after changing portal-ext.properties (config is baked in, so rebuild)
-docker compose up -d --build
+# Rebuild image after changing auth-bridge modules, then recreate the container
+docker build -f Dockerfile -t app-liferay:latest /path/to/liferay-workspace
+docker compose up -d --force-recreate
 
 # Open a shell inside the container
-docker exec -it liferay-dxp-2026q1 bash
+docker exec -it app-liferay bash
 
-# Stop and DELETE all persisted data (destructive)
+# Stop and DELETE all persisted Liferay data (destructive)
 docker compose down -v
 ```
 
-> Note: `portal-ext.properties` is copied into the image at build time, so config changes require a rebuild (`--build`), not just a restart.
-
-## Reverse Proxy / Subpath Setup
-
-If Liferay sits behind an nginx (or similar) reverse proxy and is served under a subpath such as `/portal`:
-
-1. Uncomment `portal.proxy.path=/portal` in `portal-ext.properties`.
-2. Make sure the proxy forwards to `http://<host>:8080` and passes the usual `Host` / `X-Forwarded-*` headers.
-3. Add the public hostname to `redirect.url.domains.allowed`.
-4. Rebuild and restart the container.
+> `portal-ext.properties` is bind-mounted, so editing it only needs `docker compose restart app-liferay`, not a rebuild.
 
 ## Security Notes
 
-- **Never commit** `portal-ext.properties`, `.env`, activation keys (`*.xml`, `*.li`), or the Liferay bundle – all are covered by `.gitignore`.
-- The example uses a placeholder password (`<CHANGE_ME_LIFERAY_PASSWORD>`); use a strong, unique one.
+- **Never commit** `.env`, activation keys (`*.li`, `*.xml`) or the Liferay workspace secrets – all are covered by `.gitignore`. `portal-ext.properties` is safe to commit because the database password is injected from `.env`.
+- Use a strong, unique `LIFERAY_DB_PASSWORD`, identical to the one in the Postgres stack.
 - `company.security.strangers=true` with `strangers.verify=false` lets anyone who can reach the portal create an account with no email verification. This is fine for a trusted LAN/dev setup, but **tighten it before exposing the portal publicly**.
-- Restrict PostgreSQL access (e.g. `pg_hba.conf`) to the Docker host only.
-- `.dockerignore` excludes `*.xml`/`*.li` files so license keys aren't baked into build context. Supply your activation key at runtime (see below).
-
-### Providing the DXP activation key
-
-Because license files are excluded from the image, place your activation key in Liferay's `deploy/` folder at runtime, e.g. by adding a bind mount to `docker-compose.yml`:
-
-```yaml
-    volumes:
-      - ./license:/opt/liferay/deploy   # folder containing your activation-key .xml
-```
+- `/o/auth-bridge/` is blocked at nginx; keep it that way so only Keycloak (inside `app-net`) can call the bridge.
+- The license directory is mounted read-only.
 
 ## Troubleshooting
 
 | Problem | Likely cause / fix |
 |---------|--------------------|
-| Build fails: `extracted/liferay-dxp/: not found` | The bundle isn't extracted to `extracted/liferay-dxp/`. See [step 2](#2-add-the-liferay-bundle). |
-| Build fails: `portal-ext.properties: not found` | Copy the example file: `cp portal-ext.properties.example portal-ext.properties`. |
-| Container keeps restarting / OOM-killed | Not enough RAM. Lower `-Xmx` in `JAVA_OPTS` or give Docker more memory. |
-| Can't connect to database | Check host/port/credentials in `portal-ext.properties`, that PostgreSQL allows connections from the Docker host, and that the `liferay` schema exists. |
-| Healthcheck stays `starting` for a long time | Normal on first boot (schema creation, module deployment). Watch `docker compose logs -f`. |
-| Redirect/login loops or wrong URLs | Check `web.server.host`, `web.server.http.port`, `redirect.url.domains.allowed` and `portal.proxy.path`. |
-| DXP shows trial/unlicensed notice | Activation key is missing – see [Providing the DXP activation key](#providing-the-dxp-activation-key). |
-| Wrong timestamps | Change `-Duser.timezone` in `JAVA_OPTS`. |
+| `network app-net declared as external, but could not be found` | `docker network create app-net` |
+| Build fails: `gradle-8.9-bin.zip: No such file` | Copy the Gradle zip to `<workspace>/.gradle-dist/` before building (Jenkins does this for you). |
+| Build fails: `./gradlew: not found` or module task not found | The build context isn't the Liferay workspace, or the module names differ. |
+| `LIFERAY_DB_PASSWORD` empty / `password authentication failed` | `.env` password doesn't match the Postgres stack's `.env` (it is fixed at first DB initialisation; change it with `ALTER ROLE` if needed). |
+| Can't resolve `postgres-shared` | Postgres isn't running or isn't on `app-net`. |
+| Container restarting / OOM-killed | Not enough RAM. Lower `LIFERAY_MEM_LIMIT` or give Docker more memory. |
+| Redirect/login loops or wrong URLs behind nginx | Check `portal.proxy.path`, the `web.server.forwarded.*` settings, `virtual.hosts.valid.hosts`, and nginx's `X-Forwarded-*` headers. |
+| Keycloak can't find Liferay users | Check that the auth-bridge jars are in `/opt/liferay/osgi/modules/` and active, and that `/o/auth-bridge/` is reachable from `app-keycloak` on `app-net` (it is blocked only at the public edge). |
+| DXP shows trial/unlicensed notice | Activation key missing or wrongly named in `LIFERAY_LICENSE_DIR`. |
+| Health check slow on first boot | Normal; schema creation and module deployment can take several minutes. |
+
+## Related repositories
+
+| Repository | Purpose |
+|------------|---------|
+| [jenkins-job-pipeline](https://github.com/Smr2dhi/jenkins-job-pipeline) | Integrated pipeline that deploys the whole platform (`job-liferay`, `job-infra`, `job-nginx`, `job-react-app-1`, `job-springboot`, `job-api-gateway`) |
+| `govcon360-postgres-stack` | Standalone shared PostgreSQL 16 module that provides the `liferay` schema and `liferay_user` role |
 
 ---
 

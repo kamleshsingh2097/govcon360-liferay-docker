@@ -1,16 +1,25 @@
-FROM eclipse-temurin:21-jdk
+# GovCon360 Liferay DXP image.
+# Mirrors job-liferay/Dockerfile of jenkins-job-pipeline.
+#
+# BUILD CONTEXT = the Liferay Gradle workspace (the repo that contains
+# modules/liferay-auth-bridge-api and modules/liferay-auth-bridge-impl),
+# NOT this repository. Example:
+#   docker build -f /path/to/govcon360-liferay-docker/Dockerfile -t app-liferay:latest /path/to/liferay-workspace
+#
+# The Gradle distribution is pre-cached at <workspace>/.gradle-dist/gradle-8.9-bin.zip
+# (Jenkins copies it there before the build) so the build works without downloading Gradle.
 
-ENV LIFERAY_HOME=/opt/liferay
-ENV CATALINA_HOME=/opt/liferay/tomcat
+FROM eclipse-temurin:21-jdk AS builder
+WORKDIR /workspace
 
-COPY extracted/liferay-dxp/ /opt/liferay/
-COPY drivers/postgresql-42.7.3.jar /opt/liferay/tomcat/lib/
-COPY portal-ext.properties /opt/liferay/portal-ext.properties
+COPY . .
 
-RUN mkdir -p /opt/liferay/data /opt/liferay/logs /opt/liferay/tomcat/logs && \
-    chmod +x /opt/liferay/tomcat/bin/*.sh
+RUN mkdir -p /root/.gradle/wrapper/dists/gradle-8.9-bin/90cnw93cvbtalezasaz0blq0a \
+    && cp /workspace/.gradle-dist/gradle-8.9-bin.zip /root/.gradle/wrapper/dists/gradle-8.9-bin/90cnw93cvbtalezasaz0blq0a/gradle-8.9-bin.zip \
+    && chmod +x ./gradlew \
+    && ./gradlew :modules:liferay-auth-bridge-api:jar :modules:liferay-auth-bridge-impl:jar --no-daemon
 
-EXPOSE 8080
-
-WORKDIR /opt/liferay/tomcat/bin
-CMD ["./catalina.sh", "run"]
+# Official Liferay DXP image: already contains Tomcat, the PostgreSQL JDBC driver and Java 21.
+FROM liferay/dxp:2026.q1.0-lts
+COPY --from=builder /workspace/modules/liferay-auth-bridge-api/build/libs/*.jar /opt/liferay/osgi/modules/
+COPY --from=builder /workspace/modules/liferay-auth-bridge-impl/build/libs/*.jar /opt/liferay/osgi/modules/

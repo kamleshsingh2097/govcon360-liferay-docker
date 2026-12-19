@@ -1,12 +1,7 @@
 .git
 .gitignore
 *.md
-*.7z
-*.tar.gz
-*.zip
-*.xml
-*.li
 .env
-portal-ext.properties.example
+*.li
 .DS_Store
 Thumbs.db
